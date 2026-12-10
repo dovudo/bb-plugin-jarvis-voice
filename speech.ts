@@ -8,7 +8,27 @@ import { defaultVoice, edgeVoices, isEdgeVoice, type EdgeVoice, type Voice } fro
 import { appText, cachedLang, rememberLang } from "./i18n-app";
 
 const VOICE = "jarvis-voice:voice";
+const VOICES = "jarvis-voice:voices";
 const RATE = "jarvis-voice:rate";
+// How many parts beyond the current one are synthesized in advance.
+const PARTS_AHEAD = 2;
+
+// The reason the server gave when Microsoft did not produce the audio, for the journal.
+function synthesisFailure(cause: unknown) {
+  const message = cause instanceof Error ? cause.message : "";
+  return /Speech synthesis failed \(([a-zA-Z0-9-]{1,32})\)/.exec(message)?.[1] ?? (/not installed/.test(message) ? "not-installed" : null);
+}
+
+// The voices this server offered last time. Without them a phrase spoken right after the window opens, before the
+// server has answered, would go to the system voice.
+function knownVoices(): EdgeVoice[] {
+  try {
+    const saved: unknown = JSON.parse(localStorage.getItem(VOICES) ?? "[]");
+    return Array.isArray(saved) ? saved.filter(isEdgeVoice) : [];
+  } catch {
+    return [];
+  }
+}
 
 // A voice id saved by an older version (one that is no longer offered) is ignored.
 function savedVoice(): Voice | null {
@@ -17,7 +37,7 @@ function savedVoice(): Voice | null {
 }
 
 export function useSpeechOutput(rpc: PluginRpcClient<typeof rpcContract>, connected: boolean, trace: Trace) {
-  const [voices, setVoices] = useState<EdgeVoice[]>([]);
+  const [voices, setVoices] = useState(knownVoices);
   const [language, setLanguage] = useState(cachedLang);
   const [preference, setPreference] = useState(savedVoice);
   const [rate, setRate] = useState(() => {
@@ -36,6 +56,7 @@ export function useSpeechOutput(rpc: PluginRpcClient<typeof rpcContract>, connec
   const refreshVoices = useCallback(async () => {
     const options = await rpc.call("voice_options");
     setVoices(options.voices);
+    localStorage.setItem(VOICES, JSON.stringify(options.voices));
     setLanguage(options.language);
     rememberLang(options.language);
   }, [rpc]);
@@ -78,24 +99,24 @@ export function useSpeechOutput(rpc: PluginRpcClient<typeof rpcContract>, connec
     };
     trace("speech.requested", question ? { ...details, code: "question" } : details);
     setPlaying(true);
-    // The server voice can fail for a moment (a busy server, a relay hiccup). Try once more, then speak this part
-    // with the system voice: a silent assistant is worse than a different voice.
-    const pending = new Map<number, ReturnType<typeof synthesizePart>>();
+    // Microsoft is slow at times, so the parts ahead are synthesized while the current one plays. A part that fails is
+    // spoken with the system voice, and only that part: the next one goes to the server voice again.
+    const pending = new Map<number, Promise<{ audio: string; mime: string; voice: EdgeVoice; elapsedMs: number }>>();
     function synthesizePart(index: number) {
+      const began = performance.now();
       const synthesize = () => rpc.call("synthesize", { voice: selected as EdgeVoice, text: parts[index]!, rate });
       return synthesize().catch((cause: unknown) => {
-        if (!current()) throw cause;
+        // The server has already retried Microsoft. A second request helps only when this one did not get through
+        // (a relay hiccup, a server restart); the server answers it from its cache if the audio is ready by then.
+        if (!current() || synthesisFailure(cause)) throw cause;
         return new Promise((wait) => setTimeout(wait, 500)).then(() => { if (!current()) throw cause; return synthesize(); });
-      });
+      }).then((result) => ({ ...result, elapsedMs: Math.round(performance.now() - began) }));
     }
     function prefetch(index: number) {
-      if (parts[index] && !pending.has(index)) pending.set(index, synthesizePart(index));
-      pending.get(index)?.catch(() => undefined);
-    }
-    // A failed prefetch gets a fresh attempt when its part is due: the server may be free by then.
-    function synthesized(index: number) {
-      const early = pending.get(index);
-      return early ? early.catch(() => { if (!current()) throw new Error("stale"); return synthesizePart(index); }) : synthesizePart(index);
+      if (!parts[index] || pending.has(index)) return;
+      const request = synthesizePart(index);
+      request.catch(() => undefined);
+      pending.set(index, request);
     }
     function playPart(index: number) {
       if (!current()) return;
@@ -111,10 +132,9 @@ export function useSpeechOutput(rpc: PluginRpcClient<typeof rpcContract>, connec
           failed: () => fail("system-voice", appText(language, "systemVoiceFailed")) });
         return;
       }
-      void synthesized(index).then(async ({ audio, mime }) => {
+      for (let ahead = 0; ahead <= PARTS_AHEAD; ahead++) prefetch(index + ahead);
+      void pending.get(index)!.then(async ({ audio, mime, voice, elapsedMs }) => {
         if (!current()) return;
-        // Synthesize the next part while this one plays.
-        prefetch(index + 1);
         const wave = Uint8Array.from(atob(audio), (octet) => octet.charCodeAt(0));
         const url = URL.createObjectURL(new Blob([wave], { type: mime }));
         const player = new Audio(url);
@@ -128,9 +148,13 @@ export function useSpeechOutput(rpc: PluginRpcClient<typeof rpcContract>, connec
         player.onerror = () => fail("audio-player", appText(language, "playbackFailed"));
         await player.play();
         started();
+        if (!current()) return;
+        // The journal records the voice that really spoke each part.
+        trace("speech.part", { ...details, voice, part: index, bytes: wave.length, elapsedMs });
+        if (voice !== selected) setStatus(appText(language, "speechStandIn", { voice: edgeVoices[selected as EdgeVoice].name, other: edgeVoices[voice].name }));
       }).catch((cause: unknown) => {
         if (!current()) return;
-        trace("speech.fallback", { ...details, code: diagnosticCode(cause) });
+        trace("speech.fallback", { ...details, part: index, code: synthesisFailure(cause) ?? diagnosticCode(cause) });
         setStatus(appText(language, "speechFallback"));
         speakSystem(piece, rate, { started, finished: () => playPart(index + 1),
           failed: () => fail("system-voice", appText(language, "speechFailed")) });

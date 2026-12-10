@@ -2,7 +2,7 @@ import { defineRpcContract, type BbPluginApi } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 import { join } from "node:path";
 import { createHash, randomUUID } from "node:crypto";
-import { createVoiceService } from "./voice-server";
+import { createVoiceService, SynthesisError } from "./voice-server";
 import { createTranscription, LOCAL_RETRY_BYTES, looksForeign, recognitionPrompt } from "./transcription";
 import { ask, normalize, projectMatches, stopHaiku } from "./haiku";
 import { clientDiagnostic, diagnosticCode } from "./diagnostics";
@@ -44,7 +44,8 @@ export const rpcContract = defineRpcContract({
   voice_options: { input: z.null(), output: z.object({ voices: z.array(z.enum(edgeVoiceIds)), language: z.enum(languages) }) },
   synthesize: {
     input: z.object({ voice: z.enum(edgeVoiceIds), text: z.string().trim().min(1).max(900), rate: z.number().min(0.8).max(1.2) }),
-    output: z.object({ audio: z.string(), mime: z.literal("audio/mpeg") }),
+    // voice is the one that spoke: the requested voice, or a stand-in when Microsoft did not answer for it.
+    output: z.object({ audio: z.string(), mime: z.literal("audio/mpeg"), voice: z.enum(edgeVoiceIds) }),
   },
   transcribe: {
     input: z.object({ audio: z.base64().min(100).max(12_000_000), mime: z.enum(["audio/webm", "audio/ogg", "audio/mp4", "audio/wav"]),
@@ -188,7 +189,10 @@ export default async function plugin(bb: BbPluginApi) {
   await config();
   settings.onChange(apply);
   const dataDir = join(bb.server.experimental_dataDir, "plugins", bb.pluginId);
-  const voice = createVoiceService(join(dataDir, "edge-runtime"));
+  // Every synthesis leaves a row in the journal: which voice spoke the phrase, how long Microsoft took, and why a
+  // phrase failed when it did.
+  const voice = createVoiceService(join(dataDir, "edge-runtime"), ({ ok, ...row }) =>
+    journal.write(ok ? "speech.synthesized" : "speech.provider-error", undefined, { provider: "edge", ...row }));
   const transcription = createTranscription(join(dataDir, "transcription-runtime"));
   bb.onDispose(transcription.dispose);
   bb.onDispose(stopHaiku);
@@ -773,8 +777,12 @@ export default async function plugin(bb: BbPluginApi) {
       try {
         return await voice.synthesize(selected, text, rate, context.experimental_signal);
       } catch (cause) {
-        // Microsoft's unofficial endpoint can change or block without notice. The client then uses the system voice.
-        if (!context.experimental_signal?.aborted) journal.write("speech.provider-error", undefined, { provider: "edge", code: diagnosticCode(cause) });
+        // Microsoft's unofficial endpoint can change or block without notice. The client then speaks this one phrase
+        // with the system voice. Failed runs of the synthesis are already in the journal; this covers the rest.
+        if (!(cause instanceof SynthesisError) && !context.experimental_signal?.aborted) {
+          journal.write("speech.provider-error", undefined, { provider: "edge", voice: selected,
+            code: /not installed/.test(String(cause)) ? "not-installed" : diagnosticCode(cause) });
+        }
         throw cause;
       }
     },

@@ -14,4 +14,14 @@ export const isEdgeVoice = (voice: unknown): voice is EdgeVoice => typeof voice 
 // "system" is the browser's own voice: the choice of last resort and the fallback when Microsoft does not answer.
 export type Voice = EdgeVoice | "system";
 export const defaultVoice: Record<Lang, EdgeVoice> = { en: "edge-ava", ru: "edge-svetlana" };
+// When Microsoft does not answer for the chosen voice (voices get overloaded one at a time), the same phrase is asked
+// from these, in order. A stand-in has the same gender first; the multilingual English voices read Russian too, and
+// they answer when both Russian voices are down together.
+export const standIns: Record<EdgeVoice, readonly EdgeVoice[]> = {
+  "edge-ava": ["edge-emma", "edge-andrew"],
+  "edge-andrew": ["edge-ava", "edge-emma"],
+  "edge-emma": ["edge-ava", "edge-andrew"],
+  "edge-svetlana": ["edge-ava", "edge-emma"],
+  "edge-dmitry": ["edge-andrew", "edge-ava"],
+};
 export const voiceLabel = (voice: EdgeVoice) => `${edgeVoices[voice].name} · Microsoft`;

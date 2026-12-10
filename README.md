@@ -58,7 +58,7 @@ Voice, tempo and the push-to-talk shortcut are per browser, under **Voice and ke
 
 ### Voices
 
-Jarvis speaks with Microsoft Edge neural voices through the `edge-tts` library: Ava, Andrew and Emma (US English, multilingual) and Svetlana and Dmitry (Russian). No API key and no charge. The text being spoken is sent to Microsoft's Edge Read Aloud endpoint, which is unofficial and can change without notice. When it does not answer, Jarvis speaks with your browser's system voice instead.
+Jarvis speaks with Microsoft Edge neural voices through the `edge-tts` library: Ava, Andrew and Emma (US English, multilingual) and Svetlana and Dmitry (Russian). No API key and no charge. The text being spoken is sent to Microsoft's Edge Read Aloud endpoint, which is unofficial and can change without notice. It has bad hours: it drops connections without audio, more for some voices than for others. Jarvis then retries, asks another Microsoft voice for the same phrase (and keeps to that voice for five minutes), and only when none answers speaks that one phrase with your browser's system voice. The journal (`bb jarvis-voice journal`) records which voice spoke each phrase and why.
 
 Install the runtime on the BB server:
 

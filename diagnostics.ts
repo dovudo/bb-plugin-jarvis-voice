@@ -12,7 +12,8 @@ export const clientDiagnostic = z.object({
     "recording.stopped", "recording.discarded", "recording.blocked",
     "transcription.sent", "transcription.received", "transcription.failed", "transcription.retry",
     "dictation.inserted", "command.sent", "command.received", "command.failed",
-    "speech.requested", "speech.started", "speech.finished", "speech.failed", "speech.skipped", "speech.deferred", "speech.fallback",
+    "speech.requested", "speech.started", "speech.part", "speech.finished", "speech.failed", "speech.skipped", "speech.deferred",
+    "speech.fallback",
   ]),
   source: z.enum(["grave", "f8", "ctrl-alt-j", "custom", "toggle-key", "palette", "button", "typed"]).optional(),
   mode: z.enum(["dictation", "command"]).optional(),
@@ -20,6 +21,8 @@ export const clientDiagnostic = z.object({
   bytes: z.number().int().nonnegative().optional(),
   elapsedMs: z.number().int().nonnegative().optional(),
   voice: z.enum([...edgeVoiceIds, "system"]).optional(),
+  // Which part of a spoken reply the event is about, from zero.
+  part: z.number().int().min(0).max(999).optional(),
 });
 
 type Diagnostic = z.infer<typeof clientDiagnostic>;

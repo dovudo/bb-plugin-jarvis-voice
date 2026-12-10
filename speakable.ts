@@ -17,9 +17,13 @@ export function forSpeech(text: string) {
     .trim();
 }
 
-// The first part is the first sentence, so the first sound does not wait for the whole reply to be synthesized.
-// Later parts group sentences up to 900 characters (the server limit). Line breaks are kept: they separate
-// a question from its options.
+// A reply is spoken in parts, each synthesized by its own request. Microsoft produces audio at about the speed of
+// speech, so a part is one or two sentences: about 160 characters, and never more than 300. The first part is
+// the first sentence alone, so the first sound comes early. Line breaks are kept: they separate a question from its
+// options.
+const SOFT = 160;
+const HARD = 300;
+
 export function speechParts(text: string) {
   const pieces = text.trim().split(/(?<=[.!?…])([^\S\n]+)|(\s*\n\s*)/);
   const parts: string[] = [];
@@ -30,9 +34,11 @@ export function speechParts(text: string) {
     const sentence = pieces[index]?.replace(/[^\S\n]+/g, " ").trim();
     const next = pieces[index + 2] !== undefined ? "\n" : " ";
     if (!sentence) { if (next === "\n") gap = "\n"; continue; }
-    for (const word of sentence.match(/\S{1,900}/g) ?? []) {
+    // A sentence joins the current part only while the part stays short.
+    if (part && part.length + sentence.length + 1 > SOFT) push();
+    for (const word of sentence.match(new RegExp(`\\S{1,${HARD}}`, "g")) ?? []) {
       if (!part) part = word;
-      else if (part.length + word.length + 1 <= 900) part += gap + word;
+      else if (part.length + word.length + 1 <= HARD) part += gap + word;
       else {
         push();
         part = word;
