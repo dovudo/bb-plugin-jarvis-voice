@@ -131,7 +131,7 @@ test("a stand-in Microsoft voice is reported, and a repeated phrase is answered 
 
 // The real synthesis program, run by the real Python against a stand-in for the edge_tts library. chosen is how
 // Microsoft behaves for the chosen voice; the stand-in voices always answer.
-async function realProgram(t: TestContext, chosen: "ok" | "closed" | "stall" | "down") {
+async function realProgram(t: TestContext, chosen: "ok" | "closed" | "stall" | "late-stall" | "down") {
   const dataDir = await mkdtemp(join(tmpdir(), "jarvis-edge-"));
   t.after(() => rm(dataDir, { recursive: true, force: true }));
   const bin = join(dataDir, "plugins", "jarvis-voice", "edge-runtime", "venv", "bin");
@@ -157,6 +157,12 @@ class Communicate:
         await asyncio.sleep(0.05)
         yield {"type": "audio", "data": b"ID3" + self.voice.encode()}
         if mode == "stall" and self.voice.startswith("ru-RU"):
+            await asyncio.sleep(60)
+        if mode == "late-stall" and self.voice.startswith("ru-RU"):
+            # Audio flows for longer than the silence budget, then the stream hangs.
+            for _ in range(18):
+                await asyncio.sleep(0.2)
+                yield {"type": "audio", "data": bytes(8)}
             await asyncio.sleep(60)
         yield {"type": "SentenceBoundary"}
         yield {"type": "audio", "data": bytes(60)}
@@ -200,6 +206,12 @@ test("the synthesis program: a stream that starts and then stalls does not block
   assert.equal(spoke(result), "edge-ava ID3en-US-AvaMultilingualNeural");
   assert.match(rows[0]!.failures ?? "", /^Stalled/);
   assert.ok(elapsedMs < 4000, `took ${elapsedMs} ms`);
+});
+
+test("the synthesis program: a stream lost after a long run of audio still leaves time for the stand-in", { skip: !hasPython }, async (t) => {
+  const { result, rows } = await realProgram(t, "late-stall");
+  assert.equal(spoke(result), "edge-ava ID3en-US-AvaMultilingualNeural");
+  assert.match(rows[0]!.failures ?? "", /^Stalled/);
 });
 
 test("the synthesis program: when every connection fails at once it gives up in seconds, and is not run again", { skip: !hasPython }, async (t) => {

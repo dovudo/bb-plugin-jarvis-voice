@@ -118,7 +118,10 @@ async def main(stats, box):
             done, _ = await asyncio.wait(tasks, timeout=wait, return_when=asyncio.FIRST_COMPLETED)
             now = time.monotonic() - began
             for task in done:
-                index, _ = tasks.pop(task)
+                index, heard = tasks.pop(task)
+                if heard:
+                    # The stream was alive until now: the silence it leaves starts here.
+                    silent_since = now
                 if task.exception() is None:
                     if index == 0:
                         return index, task.result()
