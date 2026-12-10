@@ -6,6 +6,8 @@ Hold a key, say what you need, release. Jarvis is a voice dispatcher that sits a
 - "Digest for the last three days: what is waiting for me?"
 - "Start an agent to fix the sidebar shortcut."
 - "Tell it to start with the logs."
+- "Show it." The thread opens in a pane on the right, or scrolled to the message you asked about.
+- "What did I forget?" Threads you read or BB archived while they still wait for you.
 
 It also dictates into any BB composer while you hold a key, and reads agents' multiple-choice questions aloud so you can answer with "option two".
 

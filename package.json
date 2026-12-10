@@ -1,6 +1,6 @@
 {
   "name": "bb-plugin-jarvis-voice",
-  "version": "0.7.1",
+  "version": "0.8.0",
   "description": "Voice dispatcher for BB: push-to-talk commands, dictation and spoken results across your threads.",
   "license": "UNLICENSED",
   "keywords": [

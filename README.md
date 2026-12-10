@@ -17,6 +17,10 @@ Things people say to it:
 - **“Research free voices and plug in the best one.”** Jarvis starts a research thread, follows it, and summarizes the finding and the next step.
 - **“What is left on me in Linear?”** Jarvis asks an agent with access to your tracker and reads back the short version.
 - **“Tell it to start with the logs.”** Jarvis forwards your words to the thread you were just talking about.
+- **“Show it.”** The thread opens in a pane on the right, next to what you were looking at, and the rest of the screen dims for a moment so your eye finds it. “Open it” replaces the main view instead.
+- **“Show me where it talks about the router password.”** The thread opens scrolled to that message, and BB highlights it.
+- **“What did I forget?”** Jarvis names the threads that slipped away while they still wait for you: the agent stopped with a question or a step that needs your approval, you read it and moved on, or BB archived the thread after a week. “Bring it back” takes the thread out of the archive and marks it unread.
+
 When an agent asks a multiple-choice question, Jarvis reads it aloud and you answer with “option two” or your own words.
 
 ### Safety

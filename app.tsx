@@ -2,12 +2,14 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import type { FormEvent } from "react";
 import { createPortal } from "react-dom";
 import {
-  definePluginApp, useBbContext, useBbNavigate, useComposers, useRealtime, useRealtimeConnectionState, useRpc,
+  definePluginApp, useBbContext, useBbNavigate, useComposers, useRealtime, useRealtimeConnectionState, useRpc, useSdk,
+  useSidebarSplitLayout,
   type PluginComposerApi,
 } from "@get-bb/plugin-sdk/app";
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import { audioBase64, startCapture } from "./recording";
+import { revealText } from "./reveal";
 import { useDiagnostics } from "./client-diagnostics";
 import { diagnosticCode, type InputSource } from "./diagnostics";
 import { useSpeechOutput } from "./speech";
@@ -46,6 +48,18 @@ function savedClient(): string {
   return id;
 }
 
+// How long the other panes stay dimmed after Jarvis shows a thread, and how long bb gets to open the pane first.
+const SPOTLIGHT_MS = 2500;
+const SPOTLIGHT_DELAY_MS = 450;
+
+// bb opens a thread at a message when toThread gets messageSeq: it loads older history, scrolls and highlights the
+// message. The option is newer than the SDK types this plugin builds against; an older bb ignores it and just opens
+// the thread.
+type ShowOptions = { split?: boolean; messageSeq?: number };
+function showThread(navigation: { toThread(threadId: string, options?: { split?: boolean }): void }, threadId: string, options: ShowOptions) {
+  (navigation as { toThread(threadId: string, options?: ShowOptions): void }).toThread(threadId, options);
+}
+
 function savedTarget(): Target | null {
   try {
     const target = JSON.parse(sessionStorage.getItem(TARGET_KEY) ?? "null");
@@ -60,6 +74,7 @@ function Overlay() {
   const route = useBbContext();
   const composers = useComposers();
   const navigation = useBbNavigate();
+  const sdk = useSdk();
   const navigationRef = useRef(navigation);
   navigationRef.current = navigation;
   const connection = useRealtimeConnectionState();
@@ -202,6 +217,41 @@ function Overlay() {
   useRealtime("notice", (raw) => {
     const payload = raw as { recipients?: string[]; item?: Notice } | null;
     if (payload?.item && payload.recipients?.some((id) => id === clientId || id === "*")) receiveNotice(payload.item);
+  });
+
+  // "Show it": the dispatcher asks this window to put a thread on screen. bb opens the pane, scrolls to the message
+  // and highlights it; the spotlight then dims the other panes for a moment so the eye finds the new one.
+  const spotlight = useRef<ReturnType<typeof setTimeout>[]>([]);
+  const stopReveal = useRef<() => void>(() => undefined);
+  // The split panes of this window, to reuse the pane Jarvis opened last instead of adding one for every "show it".
+  const layout = useSidebarSplitLayout();
+  const layoutRef = useRef(layout);
+  layoutRef.current = layout;
+  const shownPane = useRef<string | null>(null);
+  useEffect(() => () => { spotlight.current.forEach(clearTimeout); stopReveal.current(); }, []);
+  useRealtime("show", (raw) => {
+    const payload = raw as { recipients?: string[]; threadId?: string; split?: boolean; messageSeq?: number; phrases?: unknown } | null;
+    const { threadId, messageSeq } = payload ?? {};
+    if (!threadId) return;
+    // The window the user spoke from shows it; when the server does not know one, the window in front of the user.
+    if (!payload?.recipients?.includes(clientId) && !(payload?.recipients?.includes("*") && document.hasFocus())) return;
+    const split = payload?.split !== false;
+    // While the pane Jarvis opened is still the focused one, the next thread takes its place.
+    const focused = layoutRef.current?.panes.find((pane) => pane.isFocused)?.threadId ?? null;
+    const reuse = split && shownPane.current !== null && focused === shownPane.current && focused !== threadId;
+    showThread(navigationRef.current, threadId, { split: split && !reuse, ...(Number.isInteger(messageSeq) && messageSeq! >= 0 ? { messageSeq } : {}) });
+    shownPane.current = split ? threadId : null;
+    wake();
+    // The quick panel sits over the top-right corner, which is where the pane opens.
+    setOpen(false);
+    // Inside a long message, go on to the words the user asked about.
+    stopReveal.current();
+    const phrases = Array.isArray(payload?.phrases) ? payload.phrases.filter((phrase): phrase is string => typeof phrase === "string") : [];
+    stopReveal.current = phrases.length ? revealText(threadId, phrases) : () => undefined;
+    if (!split) return;
+    spotlight.current.forEach(clearTimeout);
+    const pane = (action: "spotlight" | "clear-spotlight") => { void sdk.threads.paneAction({ threadId, action }).catch(() => undefined); };
+    spotlight.current = [setTimeout(() => pane("spotlight"), SPOTLIGHT_DELAY_MS), setTimeout(() => pane("clear-spotlight"), SPOTLIGHT_DELAY_MS + SPOTLIGHT_MS)];
   });
 
   useRealtime("spoken", (raw) => {

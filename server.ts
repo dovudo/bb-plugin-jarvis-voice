@@ -7,6 +7,7 @@ import { createTranscription, FOREIGN_REFUSED_LETTERS, LOCAL_RETRY_BYTES, looksF
 import { ask, normalize, projectMatches, stopHaiku } from "./haiku";
 import { clientDiagnostic, diagnosticCode } from "./diagnostics";
 import { createJournal } from "./journal";
+import { asksUser, forgottenKind, replyEnding } from "./operator";
 import { edgeVoiceIds } from "./voice-options";
 import { isLang, languages, serverText, type Lang } from "./i18n";
 import { BRAIN, brainInstructions, brainTools, commandMessage, eventMessage, inert } from "./brain";
@@ -726,6 +727,121 @@ export default async function plugin(bb: BbPluginApi) {
       }
       // The reply may repeat the agent's question and options: thread content, so it goes through inert like the rest.
       return inert((await sendAnswer(thread, open[0], answer, (await config()).claudePath, BRAIN)).text);
+    },
+  });
+
+  // ---- The operator console: Jarvis moves the BB window for the user. ----
+
+  // The message of a thread that matches the user's words best, by BB's own search. Search covers every thread,
+  // so the thread must be among the best matches for these words.
+  async function findMessage(threadId: string, words: string) {
+    const found = await bb.sdk.threads.search({ query: words, limitPerGroup: "50" });
+    const match = [...found.active.results, ...found.archived.results].find((item) => item.thread.id === threadId)
+      ?.matches.find((item) => item.sourceSeq !== null);
+    if (!match) return null;
+    // What the window then looks for inside the message: the requested words as they are (the best place when the
+    // message has them literally), then the words around the first hit, then the hits themselves.
+    const hits = match.highlightRanges.map(({ start, end }) => match.text.slice(start, end));
+    const first = match.highlightRanges[0];
+    const around = first ? match.text.slice(Math.max(0, first.start - 20), first.end + 30).replace(/^\S*\s/, "").replace(/\s\S*$/, "") : "";
+    return { seq: match.sourceSeq!, text: clip(match.text.replace(/\s+/g, " "), 200), phrases: [words, around, ...hits] };
+  }
+  const phraseList = (phrases: string[]) => [...new Set(phrases.map((phrase) => clip(phrase.replace(/\s+/g, " "), 120)).filter(Boolean))].slice(0, 6);
+
+  bb.agents.registerTool({
+    name: "jarvis_show",
+    description: "Show a thread on the user's screen: in a pane beside what they are looking at (the other panes dim for a " +
+      "moment so the eye finds it), or in place of the current view. Can scroll the thread to one message and highlight it.",
+    presentation: { label: { pending: "Showing a thread", completed: "Showed a thread" }, icon: { glyph: "AudioLines" } },
+    parameters: z.object({
+      thread_id: z.string(),
+      place: z.enum(["side", "main"]).optional().describe("side (default): a split pane on the right, the current view stays. " +
+        "main: replace the current view, when the user says \"open it\" or \"go to it\"."),
+      find: z.string().trim().min(2).max(200).optional().describe("A few distinctive words from the place the user wants to see, " +
+        "in the language of the thread. The thread scrolls to the best matching message."),
+      message_seq: z.number().int().min(0).optional().describe("Sequence number of the message to scroll to, when you already " +
+        "know it (sourceSeq in `bb thread search --json`). Takes precedence over find."),
+    }),
+    async execute({ thread_id: threadId, place, find, message_seq: messageSeq }, context) {
+      if (!await fromBrain(context.threadId)) return notBrain();
+      const thread = await bb.sdk.threads.get({ threadId }).catch(() => null);
+      if (!thread) return toolError("Thread not found. Check thread_id with bb thread search or jarvis_threads.");
+      const found = messageSeq === undefined && find ? await findMessage(threadId, find).catch(() => null) : null;
+      const seq = messageSeq ?? found?.seq;
+      // The window the user last spoke from shows it. Without one, the window in front of the user does.
+      const phrases = phraseList(found?.phrases ?? (find ? [find] : []));
+      bb.realtime.publish("show", { recipients: state.client ? [state.client] : ["*"], threadId, split: place !== "main",
+        ...(seq !== undefined ? { messageSeq: seq } : {}), ...(phrases.length ? { phrases } : {}) });
+      journal.write("operator.show", undefined, { threadId, place: place ?? "side", scrolled: seq !== undefined, searched: !!find });
+      const where = place === "main" ? "in the main view" : "in a pane on the right";
+      const scrolled = found ? ` and scrolled to the message that says: """${inert(found.text)}"""`
+        : messageSeq !== undefined ? ` and scrolled to message ${messageSeq}`
+        : find ? `, but no message in it matched "${inert(find)}": try other words, or find the number with \`bb thread search\` and pass message_seq` : "";
+      // The window goes on to the words inside the message by itself; say so, so the brain does not promise more.
+      const within = found ? " The window then scrolls to those words inside the message and marks them, when the message has them as written." : "";
+      return `Shown ${where}${scrolled}.${within}${thread.archivedAt ? " The thread is archived; jarvis_restore brings it back to the list." : ""}`;
+    },
+  });
+
+  bb.agents.registerTool({
+    name: "jarvis_forgotten",
+    description: "Threads the user may have forgotten: the agent stopped with a question, a step that waits for approval, or an " +
+      "error, and BB no longer points at the thread, because the user has read it or BB archived it after a week untouched. " +
+      "Returns up to 12 with the end of the last agent reply. JSON. The list is a first pass: read the endings and keep " +
+      "only threads that really wait for the user.",
+    presentation: { label: { pending: "Looking for forgotten threads", completed: "Looked for forgotten threads" }, icon: { glyph: "AudioLines" } },
+    parameters: z.object({ days: z.number().min(1).max(30).optional().describe("How many days back, 14 by default.") }),
+    async execute({ days }, context) {
+      if (!await fromBrain(context.threadId)) return notBrain();
+      const window = Math.round(days ?? 14);
+      const now = Date.now();
+      const [open, archived, projects] = await Promise.all([
+        bb.sdk.threads.list({ archived: false, hasParent: false, limit: 200 }),
+        bb.sdk.threads.list({ archived: true, hasParent: false, limit: 200 }),
+        bb.sdk.projects.list({ includePersonal: true }).catch(() => []),
+      ]);
+      const names = new Map(projects.map((item) => [item.id, item.name]));
+      const candidates = [...open, ...archived].filter((thread) => thread.id !== state.brain?.threadId)
+        .flatMap((thread) => { const kind = forgottenKind(thread, now, window); return kind ? [{ thread, kind }] : []; })
+        .sort((left, right) => right.thread.updatedAt - left.thread.updatedAt).slice(0, 48);
+      const kept: Record<string, unknown>[] = [];
+      for (let index = 0; index < candidates.length && kept.length < 12; index += 6) {
+        const batch = candidates.slice(index, index + 6);
+        const outputs = await Promise.allSettled(batch.map(({ thread }) => bb.sdk.threads.output({ threadId: thread.id })));
+        batch.forEach(({ thread, kind }, position) => {
+          const read = outputs[position];
+          const reply = read?.status === "fulfilled" ? read.value.output ?? "" : "";
+          const failed = thread.status === "error";
+          if (!failed && !thread.hasPendingInteraction && !asksUser(reply)) return;
+          kept.push({
+            id: thread.id, title: inert(clip(title(thread).replace(/@thread:\S+/g, "").replace(/\s+/g, " "), 120)) || tr("thread"),
+            project: names.get(thread.projectId) ?? null,
+            why: kind === "archived" ? "archived by BB after a week untouched" : "read by the user and left open",
+            state: failed ? "stopped with an error" : thread.hasPendingInteraction ? "has an open question card" : "the reply ends with something for the user",
+            daysQuiet: Math.round((now - Math.max(thread.latestAttentionAt ?? 0, thread.lastReadAt ?? 0)) / 86_400_000),
+            ending: inert(replyEnding(reply)),
+          });
+        });
+      }
+      journal.write("operator.forgotten", undefined, { days: window, candidates: candidates.length, kept: Math.min(kept.length, 12) });
+      return JSON.stringify({ checked: candidates.length, threads: kept.slice(0, 12) });
+    },
+  });
+
+  bb.agents.registerTool({
+    name: "jarvis_restore",
+    description: "Bring a forgotten thread back in front of the user: take it out of the archive if it is there and mark it " +
+      "unread, so BB lists it among the threads that wait for the user. Nothing is sent to the agent.",
+    presentation: { label: { pending: "Bringing a thread back", completed: "Brought a thread back" }, icon: { glyph: "AudioLines" } },
+    parameters: z.object({ thread_id: z.string() }),
+    async execute({ thread_id: threadId }, context) {
+      if (!await fromBrain(context.threadId)) return notBrain();
+      const thread = await bb.sdk.threads.get({ threadId }).catch(() => null);
+      if (!thread || threadId === context.threadId) return toolError("Thread not found.");
+      if (thread.archivedAt) await bb.sdk.threads.unarchive({ threadId });
+      await bb.sdk.threads.markUnread({ threadId });
+      journal.write("operator.restore", undefined, { threadId, unarchived: !!thread.archivedAt });
+      return `"${inert(title(thread))}" is ${thread.archivedAt ? "out of the archive and " : ""}marked unread.`;
     },
   });
 
