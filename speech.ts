@@ -108,7 +108,8 @@ export function useSpeechOutput(rpc: PluginRpcClient<typeof rpcContract>, connec
       return synthesize().catch((cause: unknown) => {
         // The server has already retried Microsoft. A second request helps only when this one did not get through
         // (a relay hiccup, a server restart); the server answers it from its cache if the audio is ready by then.
-        if (!current() || synthesisFailure(cause)) throw cause;
+        // "aborted" is the server dropping a request, not Microsoft failing.
+        if (!current() || (synthesisFailure(cause) ?? "aborted") !== "aborted") throw cause;
         return new Promise((wait) => setTimeout(wait, 500)).then(() => { if (!current()) throw cause; return synthesize(); });
       }).then((result) => ({ ...result, elapsedMs: Math.round(performance.now() - began) }));
     }

@@ -15,6 +15,7 @@ import { edgeVoiceIds, edgeVoices, standIns, type EdgeVoice } from "./voice-opti
 //   and after 8 seconds of silence the second one.
 // - The first complete audio wins. A stand-in that finishes while the chosen voice is already sending audio waits
 //   for it, so the voice changes only when it has to.
+// - A connection that sends some audio and then goes quiet is given up after six seconds, and the others are asked.
 // On a healthy service the first connection answers in under a second and nothing else is opened.
 // The first voice in the list is the chosen one, except for five minutes after a stand-in had to speak (see below).
 const edgeProgram = String.raw`
@@ -25,9 +26,10 @@ import sys
 import time
 import edge_tts
 
-voices, rate, output, lang, budget = sys.argv[1:]
+voices, rate, output, lang, budget, stall = sys.argv[1:]
 voices = voices.split(",")
 budget = float(budget)
+stall = float(stall)
 text = sys.stdin.read()
 if lang == "ru":
     # Russian voices spell Latin names letter by letter.
@@ -36,6 +38,11 @@ if lang == "ru":
 text = " ".join(text.split())
 LIMIT = [4] + [2] * (len(voices) - 1)
 HOLD = 4.0
+# With nothing in flight the next connection is not left waiting for its planned time.
+IDLE_GAP = 0.5
+
+class Stalled(Exception):
+    pass
 
 def code(error):
     status = getattr(error, "status", None)
@@ -46,7 +53,17 @@ def code(error):
 async def fetch(voice, heard):
     data = bytearray()
     # The library's own retries wait between attempts; this program replaces a failed connection itself.
-    async for chunk in edge_tts.Communicate(text, voice, rate=rate, max_retries=0).stream():
+    stream = edge_tts.Communicate(text, voice, rate=rate, max_retries=0).stream().__aiter__()
+    while True:
+        try:
+            # Once audio flows, a long pause means the connection has stalled: give it up so another can be asked.
+            chunk = await (asyncio.wait_for(stream.__anext__(), stall) if heard else stream.__anext__())
+        except StopAsyncIteration:
+            break
+        except asyncio.TimeoutError:
+            if heard:
+                raise Stalled()
+            raise
         if chunk["type"] == "audio":
             heard.append(True)
             data += chunk["data"]
@@ -54,17 +71,26 @@ async def fetch(voice, heard):
         raise RuntimeError("no audio")
     return bytes(data)
 
-async def main(stats):
+async def main(stats, box):
     began = time.monotonic()
     plan = [(0.0, 0), (2.5, 0)] + [(when, index) for when, index in ((3.5, 1), (8.0, 2)) if index < len(voices)]
     opened = [0] * len(voices)
     tasks = {}
-    held = None
+    # The budget limits silence: it starts again when a connection that was sending audio is lost.
+    silent_since = 0.0
     try:
         while True:
             now = time.monotonic() - began
             sounding = any(heard for _, heard in tasks.values())
-            if not sounding:
+            if sounding:
+                silent_since = now
+            else:
+                plan[:] = [(when, index) for when, index in plan if opened[index] < LIMIT[index]]
+                if not tasks and plan:
+                    soonest = min(plan)
+                    if soonest[0] > now + IDLE_GAP:
+                        plan.remove(soonest)
+                        plan.append((now + IDLE_GAP, soonest[1]))
                 for entry in [entry for entry in plan if entry[0] <= now]:
                     plan.remove(entry)
                     index = entry[1]
@@ -74,17 +100,18 @@ async def main(stats):
                         opened[index] += 1
                         stats["connections"] += 1
             chosen_sounding = any(index == 0 and heard for index, heard in tasks.values())
+            held = box.get("held")
             if held and (not chosen_sounding or now >= held[2]):
                 return held[:2]
             if not tasks and not plan:
                 return None
             if sounding:
-                wait = held[2] - now if held else None
-            elif now >= budget:
+                wait = max(0.05, held[2] - now) if held else None
+            elif now - silent_since >= budget:
                 stats["failures"].append("slow-start")
                 return None
             else:
-                wait = max(0.05, min([budget] + [when for when, _ in plan]) - now)
+                wait = max(0.05, min([silent_since + budget] + [when for when, _ in plan]) - now)
             if not tasks:
                 await asyncio.sleep(wait)
                 continue
@@ -95,10 +122,12 @@ async def main(stats):
                 if task.exception() is None:
                     if index == 0:
                         return index, task.result()
-                    held = held or (index, task.result(), now + HOLD)
+                    if not box.get("held"):
+                        box["held"] = (index, task.result(), now + HOLD)
                     continue
                 stats["failures"].append(code(task.exception()))
-                plan.append((now, index))
+                # A replacement follows at once the first time and a little later after each further failure.
+                plan.append((now + 0.25 * (opened[index] - 1), index))
                 if index == 0:
                     # The chosen voice is in trouble: ask the first stand-in now instead of later.
                     plan[:] = [(min(when, now), other) if other == 1 else (when, other) for when, other in plan]
@@ -108,9 +137,13 @@ async def main(stats):
         await asyncio.gather(*tasks, return_exceptions=True)
 
 async def run(stats):
+    box = {}
     try:
-        return await asyncio.wait_for(main(stats), budget + 10 + len(text) * 0.1)
+        return await asyncio.wait_for(main(stats, box), budget + 10 + len(text) * 0.1)
     except asyncio.TimeoutError:
+        # Audio from a stand-in that was waiting for the chosen voice is still good.
+        if box.get("held"):
+            return box["held"][:2]
         stats["failures"].append("timeout")
         return None
 
@@ -125,10 +158,12 @@ with open(output, "wb") as file:
 print(json.dumps(stats))
 `;
 
-// How long the program waits for the first audio from any connection before it gives up.
+// How long the program accepts silence from every connection before it gives up.
 const FIRST_AUDIO_SECONDS = 24;
-// A failure this quick (the network was down, the process did not start) is worth one more run at once. A slow
-// failure already spent its connections, and the listener has waited long enough.
+// A connection that was sending audio and then paused this long has stalled.
+const STALL_SECONDS = 6;
+// A run that ended this quickly without opening its connections (the process did not start, the runtime broke) is
+// worth one more at once. A run that did open them has made its own retries, and the listener has waited long enough.
 const QUICK_FAILURE_MS = 8000;
 const CACHE_BYTES = 4_000_000;
 // After a stand-in had to speak, it is asked first for this long, so one reply is not spoken by two voices in turn.
@@ -171,6 +206,7 @@ export function createVoiceService(directory: string, report: (row: SynthesisRep
   const ready = new Map<string, Speech>();
   const jobs = new Map<string, { result: Promise<Speech>; stop: AbortController; waiters: number }>();
   let running = 0;
+  let disposed = false;
   const waiting: (() => void)[] = [];
   // Chosen voices that Microsoft is not answering for right now, with the time until which a stand-in goes first.
   const troubled = new Map<EdgeVoice, number>();
@@ -203,7 +239,7 @@ export function createVoiceService(directory: string, report: (row: SynthesisRep
     const output = join(scratch, "speech.mp3");
     const asked = (troubled.get(voice) ?? 0) > Date.now() ? [...standIns[voice], voice] : [voice, ...standIns[voice]];
     const args = ["-I", "-c", edgeProgram, asked.map((id) => edgeVoices[id].voice).join(","), `${percent < 0 ? "" : "+"}${percent}%`,
-      output, edgeVoices[voice].lang, String(FIRST_AUDIO_SECONDS)];
+      output, edgeVoices[voice].lang, String(FIRST_AUDIO_SECONDS), String(STALL_SECONDS)];
     try {
       const stats = await new Promise<ReturnType<typeof runStats>>((resolve, reject) => {
         const timeout = (FIRST_AUDIO_SECONDS + 20) * 1000 + text.length * 120;
@@ -251,9 +287,9 @@ export function createVoiceService(directory: string, report: (row: SynthesisRep
         } catch (cause) {
           const elapsedMs = Date.now() - began;
           const failure = cause instanceof SynthesisError ? cause : new SynthesisError("error");
-          if (signal.aborted) throw failure;
+          if (signal.aborted) throw new SynthesisError("aborted");
           report({ ...row, ok: false, elapsedMs, code: failure.code, connections: failure.connections, failures: failure.failures.join(",") });
-          if (attempt >= 2 || elapsedMs > QUICK_FAILURE_MS) throw failure;
+          if (attempt >= 2 || elapsedMs > QUICK_FAILURE_MS || failure.connections > 1) throw failure;
           await new Promise((resolve) => setTimeout(resolve, 300));
         }
       }
@@ -261,6 +297,7 @@ export function createVoiceService(directory: string, report: (row: SynthesisRep
   }
 
   async function synthesize(voice: EdgeVoice, text: string, rate: number, signal?: AbortSignal) {
+    if (disposed) throw new SynthesisError("aborted");
     const percent = Math.round((rate - 1) * 100);
     const key = JSON.stringify([voice, percent, text]);
     const cached = ready.get(key);
@@ -282,7 +319,11 @@ export function createVoiceService(directory: string, report: (row: SynthesisRep
     shared.waiters++;
     const speech = await new Promise<Speech>((resolve, reject) => {
       const leave = () => {
-        if (--shared.waiters === 0) shared.stop.abort();
+        if (--shared.waiters === 0) {
+          shared.stop.abort();
+          // The next request for this phrase starts its own synthesis instead of joining one that is being stopped.
+          if (jobs.get(key) === shared) jobs.delete(key);
+        }
         reject(new SynthesisError("aborted"));
       };
       if (signal?.aborted) return leave();
@@ -292,5 +333,13 @@ export function createVoiceService(directory: string, report: (row: SynthesisRep
     return { ...speech, mime: "audio/mpeg" as const };
   }
 
-  return { voices, synthesize, dispose: () => { for (const child of children) child.kill(); } };
+  // Stopping aborts every synthesis through its own signal, so a killed program is not taken for a failure and run again.
+  function dispose() {
+    disposed = true;
+    for (const job of jobs.values()) job.stop.abort();
+    jobs.clear();
+    for (const child of children) child.kill();
+  }
+
+  return { voices, synthesize, dispose };
 }

@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -6,6 +7,7 @@ import { test, type TestContext } from "node:test";
 import { createFakePluginHost } from "@get-bb/plugin-sdk/testing";
 import plugin from "../server";
 import { speechParts } from "../speakable";
+import { createVoiceService } from "../voice-server";
 
 test("the first speech part is the first sentence so playback starts early", () => {
   assert.deepEqual(speechParts("Done. I checked the thread, version 1.5 works! Is the agent waiting for an answer?"),
@@ -87,9 +89,10 @@ async function journalRows(harness: ReturnType<typeof createFakePluginHost>["har
 }
 
 test("a phrase that fails once is synthesized again instead of going to the system voice", async (t) => {
-  // The first run fails with the reason Microsoft gives on a bad hour; the second one succeeds.
+  // The first run breaks before it opens a connection; the second one succeeds. (A run that did open its connections
+  // has made its own retries and is not repeated.)
   const { dataDir, log } = await fakeEdge(t, false, `if [ "$(wc -l < "$LOG")" -lt 2 ]; then
-  echo '{"connections": 8, "failures": ["ConnectionClosedBeforeAudio"]}' >&2; exit 2; fi\n`.replace(/\$LOG/g, "$0.log"));
+  echo '{"connections": 0, "failures": ["OSError"]}' >&2; exit 2; fi\n`.replace(/\$LOG/g, "$0.log"));
   await writeFile(join(dataDir, "plugins", "jarvis-voice", "edge-runtime", "venv", "bin", "python"),
     (await readFile(join(dataDir, "plugins", "jarvis-voice", "edge-runtime", "venv", "bin", "python"), "utf8")).replaceAll("$0.log", log));
   const { bb, harness } = createFakePluginHost({ pluginId: "jarvis-voice", dataDir });
@@ -99,7 +102,7 @@ test("a phrase that fails once is synthesized again instead of going to the syst
   assert.match(Buffer.from(result.audio, "base64").toString(), /^ID3/);
   assert.equal(result.voice, "edge-svetlana");
   assert.deepEqual((await journalRows(harness)).map(({ kind, attempt, code, voice, spokenBy }) => ({ kind, attempt, code, voice, spokenBy })), [
-    { kind: "speech.provider-error", attempt: 1, code: "ConnectionClosedBeforeAudio", voice: "edge-svetlana", spokenBy: undefined },
+    { kind: "speech.provider-error", attempt: 1, code: "OSError", voice: "edge-svetlana", spokenBy: undefined },
     { kind: "speech.synthesized", attempt: 2, code: undefined, voice: "edge-svetlana", spokenBy: "edge-svetlana" },
   ]);
 });
@@ -124,6 +127,124 @@ test("a stand-in Microsoft voice is reported, and a repeated phrase is answered 
     [{ kind: "speech.synthesized", voice: "edge-svetlana", spokenBy: "edge-ava", connections: 3, failures: "ConnectionClosedBeforeAudio" },
       // The fake program again names the second voice of its list, which is now Emma.
       { kind: "speech.synthesized", voice: "edge-svetlana", spokenBy: "edge-emma", connections: 3, failures: "ConnectionClosedBeforeAudio" }]);
+});
+
+// The real synthesis program, run by the real Python against a stand-in for the edge_tts library. chosen is how
+// Microsoft behaves for the chosen voice; the stand-in voices always answer.
+async function realProgram(t: TestContext, chosen: "ok" | "closed" | "stall" | "down") {
+  const dataDir = await mkdtemp(join(tmpdir(), "jarvis-edge-"));
+  t.after(() => rm(dataDir, { recursive: true, force: true }));
+  const bin = join(dataDir, "plugins", "jarvis-voice", "edge-runtime", "venv", "bin");
+  const library = join(dataDir, "stub", "edge_tts");
+  await mkdir(bin, { recursive: true });
+  await mkdir(library, { recursive: true });
+  await writeFile(join(library, "__init__.py"), `
+import asyncio, os
+
+class ConnectionClosedBeforeAudio(Exception):
+    pass
+
+class Communicate:
+    def __init__(self, text, voice, rate="+0%", max_retries=2):
+        assert max_retries == 0
+        self.voice = voice
+
+    async def stream(self):
+        mode = os.environ["JARVIS_TEST_CHOSEN"]
+        if mode == "down" or (mode == "closed" and self.voice.startswith("ru-RU")):
+            await asyncio.sleep(0.02)
+            raise ConnectionClosedBeforeAudio()
+        await asyncio.sleep(0.05)
+        yield {"type": "audio", "data": b"ID3" + self.voice.encode()}
+        if mode == "stall" and self.voice.startswith("ru-RU"):
+            await asyncio.sleep(60)
+        yield {"type": "SentenceBoundary"}
+        yield {"type": "audio", "data": bytes(60)}
+`);
+  // Drops the isolation flag so the stand-in library is found, and shortens the waits: three seconds of silence,
+  // 0.3 seconds for a stalled stream.
+  await writeFile(join(bin, "python"), `#!/bin/sh\nshift\nexport PYTHONPATH=${JSON.stringify(join(dataDir, "stub"))} JARVIS_TEST_CHOSEN=${chosen}\n` +
+    `exec python3 "$1" "$2" "$3" "$4" "$5" "$6" 3 0.3\n`);
+  await chmod(join(bin, "python"), 0o755);
+  const { bb, harness } = createFakePluginHost({ pluginId: "jarvis-voice", dataDir });
+  t.after(() => harness.lifecycle.dispose());
+  await plugin(bb);
+  const began = Date.now();
+  const result = await harness.behavior.callRpc("synthesize", { voice: "edge-svetlana", text: "Привет, BB.", rate: 1 })
+    .then((value) => value as { audio: string; voice: string }, (error: Error) => error);
+  return { result, elapsedMs: Date.now() - began, rows: await journalRows(harness) };
+}
+const spoke = (result: { audio: string; voice: string } | Error) => result instanceof Error ? result.message
+  : `${result.voice} ${Buffer.from(result.audio, "base64").subarray(0, 40).toString().replace(/\0+$/, "")}`;
+const hasPython = spawnSync("python3", ["-c", "import asyncio"]).status === 0;
+
+test("the synthesis program: a healthy voice answers through one connection", { skip: !hasPython }, async (t) => {
+  const { result, rows } = await realProgram(t, "ok");
+  assert.equal(spoke(result), "edge-svetlana ID3ru-RU-SvetlanaNeural");
+  assert.deepEqual(rows.map(({ kind, spokenBy, connections, failures }) => ({ kind, spokenBy, connections, failures })),
+    [{ kind: "speech.synthesized", spokenBy: "edge-svetlana", connections: 1, failures: "" }]);
+});
+
+test("the synthesis program: when Microsoft closes the chosen voice's connections, a stand-in voice speaks", { skip: !hasPython }, async (t) => {
+  const { result, rows, elapsedMs } = await realProgram(t, "closed");
+  assert.equal(spoke(result), "edge-ava ID3en-US-AvaMultilingualNeural");
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0]!.spokenBy, "edge-ava");
+  assert.match(rows[0]!.failures ?? "", /^ConnectionClosedBeforeAudio/);
+  // The stand-in is asked as soon as the chosen voice fails, not at its planned time.
+  assert.ok(elapsedMs < 2500, `took ${elapsedMs} ms`);
+});
+
+test("the synthesis program: a stream that starts and then stalls does not block the stand-in", { skip: !hasPython }, async (t) => {
+  const { result, rows, elapsedMs } = await realProgram(t, "stall");
+  assert.equal(spoke(result), "edge-ava ID3en-US-AvaMultilingualNeural");
+  assert.match(rows[0]!.failures ?? "", /^Stalled/);
+  assert.ok(elapsedMs < 4000, `took ${elapsedMs} ms`);
+});
+
+test("the synthesis program: when every connection fails at once it gives up in seconds, and is not run again", { skip: !hasPython }, async (t) => {
+  const { result, rows, elapsedMs } = await realProgram(t, "down");
+  assert.equal(spoke(result), "Speech synthesis failed (ConnectionClosedBeforeAudio)");
+  assert.deepEqual(rows.map(({ kind, attempt, code, connections }) => ({ kind, attempt, code, connections })),
+    [{ kind: "speech.provider-error", attempt: 1, code: "ConnectionClosedBeforeAudio", connections: 8 }]);
+  assert.ok(elapsedMs < 6000, `took ${elapsedMs} ms`);
+});
+
+test("an abandoned synthesis is not joined by the next request, and nothing runs after the service stops", async (t) => {
+  // The first run is slow, so it can be abandoned while it works.
+  const { dataDir, log } = await fakeEdge(t, false, `[ "$(wc -l < "$0.log")" -lt 2 ] && sleep 2\n`);
+  const python = join(dataDir, "plugins", "jarvis-voice", "edge-runtime", "venv", "bin", "python");
+  await writeFile(python, (await readFile(python, "utf8")).replaceAll("$0.log", log));
+  const rows: { ok: boolean; code?: string }[] = [];
+  const service = createVoiceService(join(dataDir, "plugins", "jarvis-voice", "edge-runtime"), (row) => rows.push(row));
+  const leaving = new AbortController();
+  const abandoned = service.synthesize("edge-ava", "Hello there.", 1, leaving.signal);
+  // The fake program logs a line as it starts.
+  const started = async (runs: number) => {
+    for (let waited = 0; waited < 5000; waited += 50) {
+      if ((await readFile(log, "utf8").catch(() => "")).trim().split("\n").filter(Boolean).length >= runs) return;
+      await new Promise((wait) => setTimeout(wait, 50));
+    }
+    assert.fail(`run ${runs} did not start`);
+  };
+  await started(1);
+  leaving.abort();
+  await assert.rejects(abandoned, /aborted/);
+  // The same phrase right away gets its own run instead of the one that is being stopped.
+  const again = await service.synthesize("edge-ava", "Hello there.", 1);
+  assert.match(Buffer.from(again.audio, "base64").toString(), /^ID3/);
+  // An abandoned run is not a failure of Microsoft and is not reported as one.
+  assert.deepEqual(rows.map(({ ok, code }) => ({ ok, code })), [{ ok: true, code: undefined }]);
+
+  // Stopping the service ends a run in progress without starting it again.
+  await writeFile(python, (await readFile(python, "utf8")).replace("-lt 2", "-lt 99"));
+  const running = service.synthesize("edge-ava", "Another phrase.", 1);
+  await started(3);
+  service.dispose();
+  await assert.rejects(running, /aborted/);
+  await new Promise((wait) => setTimeout(wait, 600));
+  assert.equal((await readFile(log, "utf8")).trim().split("\n").length, 3);
+  await assert.rejects(service.synthesize("edge-ava", "One more.", 1), /aborted/);
 });
 
 test("without the edge-tts runtime no voice is offered and synthesis is refused", async (t) => {
