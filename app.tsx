@@ -228,7 +228,21 @@ function Overlay() {
   const layoutRef = useRef(layout);
   layoutRef.current = layout;
   const shownPane = useRef<string | null>(null);
-  useEffect(() => () => { spotlight.current.forEach(clearTimeout); stopReveal.current(); }, []);
+  // The thread whose pane is in the spotlight now. It is cleared before the next one and when the overlay goes away:
+  // the dimming is shared by every window and must not be left on.
+  const lit = useRef<string | null>(null);
+  const sdkRef = useRef(sdk);
+  sdkRef.current = sdk;
+  const dim = useCallback((threadId: string, action: "spotlight" | "clear-spotlight") => {
+    lit.current = action === "spotlight" ? threadId : lit.current === threadId ? null : lit.current;
+    void sdkRef.current.threads.paneAction({ threadId, action }).catch(() => undefined);
+  }, []);
+  const endSpotlight = useCallback(() => {
+    spotlight.current.forEach(clearTimeout);
+    spotlight.current = [];
+    if (lit.current) dim(lit.current, "clear-spotlight");
+  }, [dim]);
+  useEffect(() => () => { endSpotlight(); stopReveal.current(); }, [endSpotlight]);
   useRealtime("show", (raw) => {
     const payload = raw as { recipients?: string[]; threadId?: string; split?: boolean; messageSeq?: number; phrases?: unknown } | null;
     const { threadId, messageSeq } = payload ?? {};
@@ -237,10 +251,13 @@ function Overlay() {
     if (!payload?.recipients?.includes(clientId) && !(payload?.recipients?.includes("*") && document.hasFocus())) return;
     const split = payload?.split !== false;
     // While the pane Jarvis opened is still the focused one, the next thread takes its place.
-    const focused = layoutRef.current?.panes.find((pane) => pane.isFocused)?.threadId ?? null;
+    const panes = layoutRef.current?.panes ?? [];
+    const focused = panes.find((pane) => pane.isFocused)?.threadId ?? null;
     const reuse = split && shownPane.current !== null && focused === shownPane.current && focused !== threadId;
+    // A thread that was already open in a pane is the user's own pane: bb only focuses it, and it is never reused.
+    const alreadyOpen = panes.some((pane) => pane.threadId === threadId);
     showThread(navigationRef.current, threadId, { split: split && !reuse, ...(Number.isInteger(messageSeq) && messageSeq! >= 0 ? { messageSeq } : {}) });
-    shownPane.current = split ? threadId : null;
+    shownPane.current = split && !alreadyOpen ? threadId : null;
     wake();
     // The quick panel sits over the top-right corner, which is where the pane opens.
     setOpen(false);
@@ -248,10 +265,10 @@ function Overlay() {
     stopReveal.current();
     const phrases = Array.isArray(payload?.phrases) ? payload.phrases.filter((phrase): phrase is string => typeof phrase === "string") : [];
     stopReveal.current = phrases.length ? revealText(threadId, phrases) : () => undefined;
+    endSpotlight();
     if (!split) return;
-    spotlight.current.forEach(clearTimeout);
-    const pane = (action: "spotlight" | "clear-spotlight") => { void sdk.threads.paneAction({ threadId, action }).catch(() => undefined); };
-    spotlight.current = [setTimeout(() => pane("spotlight"), SPOTLIGHT_DELAY_MS), setTimeout(() => pane("clear-spotlight"), SPOTLIGHT_DELAY_MS + SPOTLIGHT_MS)];
+    spotlight.current = [setTimeout(() => dim(threadId, "spotlight"), SPOTLIGHT_DELAY_MS),
+      setTimeout(() => dim(threadId, "clear-spotlight"), SPOTLIGHT_DELAY_MS + SPOTLIGHT_MS)];
   });
 
   useRealtime("spoken", (raw) => {

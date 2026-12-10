@@ -295,6 +295,18 @@ test("English speech is kept: commands in the default language and dictation in 
   assert.equal(looksForeign("Посмотри задачи по Acme Billing и Widget", "ru"), false);
 });
 
+test("with English as the default, speech in another language is kept as the user said it", async (t) => {
+  const said = "Найди тред про камеры и скажи, менял ли он пароль роутера.";
+  for (const mode of ["command", "dictation"]) {
+    const { bb, harness } = createFakePluginHost({ pluginId: "jarvis-voice", dataDir: await emptyDataDir(t),
+      settings: { language: "en" }, sdk: { system: { transcribeVoice: async () => ({ text: said }) } } });
+    t.after(() => harness.lifecycle.dispose());
+    await plugin(bb);
+    assert.deepEqual(await harness.behavior.callRpc("transcribe", { audio: "A".repeat(200), mime: "audio/webm", mode }), { text: said }, mode);
+    assert.equal(harness.inspection.sdk.callsTo("system.transcribeVoice").length, 1);
+  }
+});
+
 test("the default language decides what counts as a wrong guess of the recognizer", async () => {
   const { looksForeign } = await import("../transcription");
   // A short Russian phrase that came back translated or transliterated.

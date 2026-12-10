@@ -787,44 +787,53 @@ export default async function plugin(bb: BbPluginApi) {
     name: "jarvis_forgotten",
     description: "Threads the user may have forgotten: the agent stopped with a question, a step that waits for approval, or an " +
       "error, and BB no longer points at the thread, because the user has read it or BB archived it after a week untouched. " +
-      "Returns up to 12 with the end of the last agent reply. JSON. The list is a first pass: read the endings and keep " +
-      "only threads that really wait for the user.",
+      "Returns up to 12 with the end of the last agent reply, archived ones and the longest-waiting first; notShown is how many " +
+      "more there are, couldNotRead how many replies BB did not return (those are unknown, not clear). JSON. The list is a " +
+      "first pass: read the endings and keep only threads that really wait for the user.",
     presentation: { label: { pending: "Looking for forgotten threads", completed: "Looked for forgotten threads" }, icon: { glyph: "AudioLines" } },
     parameters: z.object({ days: z.number().min(1).max(30).optional().describe("How many days back, 14 by default.") }),
     async execute({ days }, context) {
       if (!await fromBrain(context.threadId)) return notBrain();
       const window = Math.round(days ?? 14);
       const now = Date.now();
-      const [open, archived, projects] = await Promise.all([
+      const lists = await Promise.all([
         bb.sdk.threads.list({ archived: false, hasParent: false, limit: 200 }),
         bb.sdk.threads.list({ archived: true, hasParent: false, limit: 200 }),
-        bb.sdk.projects.list({ includePersonal: true }).catch(() => []),
-      ]);
+      ]).catch(() => null);
+      if (!lists) return toolError("BB did not return the thread lists. Tell the user the check failed and try again later.");
+      const projects = await bb.sdk.projects.list({ includePersonal: true }).catch(() => []);
       const names = new Map(projects.map((item) => [item.id, item.name]));
-      const candidates = [...open, ...archived].filter((thread) => thread.id !== state.brain?.threadId)
+      const candidates = lists.flat().filter((thread) => thread.id !== state.brain?.threadId)
         .flatMap((thread) => { const kind = forgottenKind(thread, now, window); return kind ? [{ thread, kind }] : []; })
         .sort((left, right) => right.thread.updatedAt - left.thread.updatedAt).slice(0, 48);
-      const kept: Record<string, unknown>[] = [];
-      for (let index = 0; index < candidates.length && kept.length < 12; index += 6) {
+      const kept: { archived: boolean; quiet: number; row: Record<string, unknown> }[] = [];
+      let unreadable = 0;
+      for (let index = 0; index < candidates.length; index += 6) {
         const batch = candidates.slice(index, index + 6);
         const outputs = await Promise.allSettled(batch.map(({ thread }) => bb.sdk.threads.output({ threadId: thread.id })));
         batch.forEach(({ thread, kind }, position) => {
           const read = outputs[position];
+          if (read?.status !== "fulfilled") unreadable++;
           const reply = read?.status === "fulfilled" ? read.value.output ?? "" : "";
           const failed = thread.status === "error";
           if (!failed && !thread.hasPendingInteraction && !asksUser(reply)) return;
-          kept.push({
+          const quiet = now - Math.max(thread.latestAttentionAt ?? 0, thread.lastReadAt ?? 0);
+          kept.push({ archived: kind === "archived", quiet, row: {
             id: thread.id, title: inert(clip(title(thread).replace(/@thread:\S+/g, "").replace(/\s+/g, " "), 120)) || tr("thread"),
-            project: names.get(thread.projectId) ?? null,
+            project: inert(names.get(thread.projectId) ?? "") || null,
             why: kind === "archived" ? "archived by BB after a week untouched" : "read by the user and left open",
             state: failed ? "stopped with an error" : thread.hasPendingInteraction ? "has an open question card" : "the reply ends with something for the user",
-            daysQuiet: Math.round((now - Math.max(thread.latestAttentionAt ?? 0, thread.lastReadAt ?? 0)) / 86_400_000),
+            daysQuiet: Math.round(quiet / 86_400_000),
             ending: inert(replyEnding(reply)),
-          });
+          } });
         });
       }
-      journal.write("operator.forgotten", undefined, { days: window, candidates: candidates.length, kept: Math.min(kept.length, 12) });
-      return JSON.stringify({ checked: candidates.length, threads: kept.slice(0, 12) });
+      // Archived threads first: nothing on screen points at them. Then the ones that have waited longest.
+      kept.sort((left, right) => Number(right.archived) - Number(left.archived) || right.quiet - left.quiet);
+      journal.write("operator.forgotten", undefined, { days: window, candidates: candidates.length, kept: kept.length, unreadable });
+      return JSON.stringify({ candidates: candidates.length, waiting: kept.length, notShown: Math.max(0, kept.length - 12),
+        // Replies that could not be read are unknown, not clear: say so instead of "nothing is forgotten".
+        ...(unreadable ? { couldNotRead: unreadable } : {}), threads: kept.slice(0, 12).map(({ row }) => row) });
     },
   });
 
@@ -923,7 +932,9 @@ export default async function plugin(bb: BbPluginApi) {
           }, lang, recognitionPrompt(lang, vocabulary));
         // The transcript is not in the default language: the recognizer guessed the language wrong, or the user did
         // speak another one.
-        if (looksForeign(response.text, lang, vocabulary)) {
+        // Only for Russian: BB's recognizer errs in one direction, turning Russian speech into English or a
+        // neighbor of Russian. With English as the default a transcript in another language is what the user said.
+        if (lang === "ru" && looksForeign(response.text, lang, vocabulary)) {
           journal.write("transcription.foreign", attemptId, { provider, mode, ...(command ? { text: response.text } : {}) });
           // First a second pass through BB with a prompt that insists on the language (seconds). For a command, then
           // local Whisper with the language forced, but only for short clips: on a shared server it runs slower than
