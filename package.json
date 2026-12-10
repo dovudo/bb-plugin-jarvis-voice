@@ -1,0 +1,78 @@
+{
+  "name": "bb-plugin-jarvis-voice",
+  "version": "0.7.0",
+  "description": "Voice dispatcher for BB: push-to-talk commands, dictation and spoken results across your threads.",
+  "license": "UNLICENSED",
+  "keywords": [
+    "bb-plugin",
+    "voice",
+    "speech",
+    "push-to-talk",
+    "dictation",
+    "text-to-speech",
+    "hands-free",
+    "dispatcher"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/dovudo/bb-plugin-jarvis-voice.git"
+  },
+  "type": "module",
+  "engines": {
+    "bb": ">=0.50",
+    "bbPluginSdk": ">=0.6.157"
+  },
+  "bb": {
+    "name": "Jarvis Voice",
+    "description": "Hold a key and tell a voice dispatcher what to do across your threads; hear the result.",
+    "branding": {
+      "icon": "AudioLines"
+    },
+    "server": "./server.ts",
+    "app": "./app.tsx"
+  },
+  "bbMarketplace": {
+    "category": "thread-management",
+    "secondaryCategories": [
+      "agents-and-providers",
+      "notifications"
+    ]
+  },
+  "dependencies": {
+    "@radix-ui/react-checkbox": "^1.4.1",
+    "@radix-ui/react-slot": "^1.5.0",
+    "zod": "^4.6.5"
+  },
+  "devDependencies": {
+    "@get-bb/plugin-sdk": "0.6.157",
+    "@pierre/diffs": "~1.2.12",
+    "@radix-ui/react-alert-dialog": "^1.2.1",
+    "@radix-ui/react-context-menu": "^2.4.1",
+    "@radix-ui/react-dialog": "^1.3.1",
+    "@radix-ui/react-dropdown-menu": "^2.2.1",
+    "@radix-ui/react-hover-card": "^1.2.1",
+    "@radix-ui/react-menubar": "^1.2.1",
+    "@radix-ui/react-navigation-menu": "^1.4.1",
+    "@radix-ui/react-popover": "^1.3.1",
+    "@radix-ui/react-select": "^2.4.1",
+    "@radix-ui/react-tooltip": "^1.4.1",
+    "@types/better-sqlite3": "^7.6.12",
+    "@types/node": "^22.0.0",
+    "@types/react": "^19.0.0",
+    "@types/react-dom": "^19.0.0",
+    "better-sqlite3": "^12.0.0",
+    "class-variance-authority": "^0.7.1",
+    "clsx": "^2.1.1",
+    "cron-parser": "^5.5.0",
+    "hono": "^4.11.9",
+    "sonner": "^1.7.4",
+    "tailwind-merge": "^3.7.0",
+    "tsx": "^4.23.15",
+    "typescript": "^5.7.0",
+    "vaul": "^1.1.2"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "tsx --test tests/*.test.ts"
+  }
+}
