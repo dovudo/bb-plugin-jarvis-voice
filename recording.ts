@@ -1,3 +1,4 @@
+import type { Lang } from "./i18n";
 export const MAX_RECORDING_MS = 4 * 60_000;
 
 type StopReason = "manual" | "cancel" | "escape" | "blur" | "hidden" | "unmount" | "time-limit" | "microphone-error" | "stream-ended";
@@ -80,7 +81,7 @@ export function audioBase64(clip: Blob): Promise<string> {
   });
 }
 
-export function speakSystem(text: string, rate: number, callbacks: { started(): void; finished(): void; failed(): void }) {
+export function speakSystem(text: string, rate: number, callbacks: { started(): void; finished(): void; failed(): void }, lang: Lang = "en") {
   if (!("speechSynthesis" in window)) {
     callbacks.failed();
     return;
@@ -88,8 +89,9 @@ export function speakSystem(text: string, rate: number, callbacks: { started(): 
   const synth = window.speechSynthesis;
   synth.cancel();
   const utterance = new SpeechSynthesisUtterance(text);
-  // The system voice follows the language of the text, not of the interface: an agent may answer in either.
-  const russianText = /[\u0400-\u04FF]/.test(text);
+  // The system voice follows the language of the text: an agent may answer in either. Text with no letters of
+  // either language (a number, a time) is read in the default language.
+  const russianText = /[\u0400-\u04FF]/.test(text) || (lang === "ru" && !/[a-z]/i.test(text));
   utterance.lang = russianText ? "ru-RU" : "en-US";
   utterance.rate = rate;
   utterance.onstart = callbacks.started;

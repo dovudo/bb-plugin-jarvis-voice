@@ -274,22 +274,61 @@ test("Russian speech that comes back as English is not routed", async (t) => {
 
 test("English speech is kept: commands in the default language and dictation in any", async (t) => {
   const said = "Check the payment integration and add retry tests for webhooks.";
-  for (const [language, mode] of [["en", "command"], ["en", "dictation"], ["ru", "dictation"]]) {
+  for (const [language, mode] of [["en", "command"], ["en", "dictation"], ["ru", "dictation"]] as const) {
     const { bb, harness } = createFakePluginHost({ pluginId: "jarvis-voice", dataDir: await emptyDataDir(t),
       settings: { language, vocabulary: "Acme, Widget" }, sdk: { system: { transcribeVoice: async () => ({ text: said }) } } });
     t.after(() => harness.lifecycle.dispose());
     await plugin(bb);
     assert.deepEqual(await harness.behavior.callRpc("transcribe", { audio: "A".repeat(200), mime: "audio/webm", mode }), { text: said },
       `${language} ${mode}`);
-    assert.equal(harness.inspection.sdk.callsTo("system.transcribeVoice").length, 1);
+    // With Russian as the default language the recognizer is asked once more, in case it guessed the language wrong.
+    // The dictation is kept as heard when the second pass agrees.
+    assert.equal(harness.inspection.sdk.callsTo("system.transcribeVoice").length, language === "ru" ? 2 : 1);
     if (language === "en") {
       assert.match((harness.inspection.sdk.callsTo("system.transcribeVoice")[0]![0] as { prompt: string }).prompt, /^A voice command.*Acme, Widget/);
     }
   }
   const { looksForeign } = await import("../transcription");
-  assert.equal(looksForeign(said), true);
-  assert.equal(looksForeign("Запусти агента в проекте Acme: fix webhook retries and add tests"), false);
-  assert.equal(looksForeign("Посмотри задачи по Acme Billing и Widget"), false);
+  assert.equal(looksForeign(said, "ru"), true);
+  assert.equal(looksForeign(said, "en"), false);
+  assert.equal(looksForeign("Запусти агента в проекте Acme: fix webhook retries and add tests", "ru"), false);
+  assert.equal(looksForeign("Посмотри задачи по Acme Billing и Widget", "ru"), false);
+});
+
+test("the default language decides what counts as a wrong guess of the recognizer", async () => {
+  const { looksForeign } = await import("../transcription");
+  // A short Russian phrase that came back translated or transliterated.
+  assert.equal(looksForeign("Show it", "ru"), true);
+  assert.equal(looksForeign("Pokazhi ego", "ru"), true);
+  // Russian speech returned as Ukrainian: the script is right, the letters are not.
+  assert.equal(looksForeign("Відкрий тред про камери", "ru"), true);
+  assert.equal(looksForeign("Покажи его", "ru"), false);
+  // Names from the vocabulary, short words and words shared by both languages are not a wrong guess.
+  assert.equal(looksForeign("Acme Widget", "ru", "Acme, Widget"), false);
+  assert.equal(looksForeign("Ok, Jarvis", "ru"), false);
+  assert.equal(looksForeign("Да", "en"), false);
+  // The same check for English as the default.
+  assert.equal(looksForeign("Покажи его", "en"), true);
+  assert.equal(looksForeign("Show it", "en"), false);
+});
+
+test("a short command that came back in the wrong language is recognized again", async (t) => {
+  const heard = ["Show it", "Покажи его"];
+  const { bb, harness } = createFakePluginHost({ pluginId: "jarvis-voice", dataDir: await emptyDataDir(t),
+    settings: { language: "ru" }, sdk: { system: { transcribeVoice: async () => ({ text: heard.shift() ?? "" }) } } });
+  t.after(() => harness.lifecycle.dispose());
+  await plugin(bb);
+  assert.deepEqual(await harness.behavior.callRpc("transcribe", { audio: "A".repeat(200), mime: "audio/webm", mode: "command" }), { text: "Покажи его" });
+  assert.match((harness.inspection.sdk.callsTo("system.transcribeVoice")[1]![0] as { prompt: string }).prompt, /^Это запись на русском языке/);
+});
+
+test("a short foreign phrase is kept as heard when the second pass agrees with the first", async (t) => {
+  const { bb, harness } = createFakePluginHost({ pluginId: "jarvis-voice", dataDir: await emptyDataDir(t),
+    settings: { language: "ru" }, sdk: { system: { transcribeVoice: async () => ({ text: "Deploy status" }) } } });
+  t.after(() => harness.lifecycle.dispose());
+  await plugin(bb);
+  assert.deepEqual(await harness.behavior.callRpc("transcribe", { audio: "A".repeat(200), mime: "audio/webm", mode: "command" }), { text: "Deploy status" });
+  assert.equal(harness.inspection.sdk.callsTo("system.transcribeVoice").length, 2);
 });
 
 test("spoken text drops hashes, IDs, paths and markdown", async () => {

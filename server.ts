@@ -3,7 +3,7 @@ import { z } from "zod";
 import { join } from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import { createVoiceService, SynthesisError } from "./voice-server";
-import { createTranscription, LOCAL_RETRY_BYTES, looksForeign, recognitionPrompt } from "./transcription";
+import { createTranscription, FOREIGN_REFUSED_LETTERS, LOCAL_RETRY_BYTES, looksForeign, recognitionPrompt } from "./transcription";
 import { ask, normalize, projectMatches, stopHaiku } from "./haiku";
 import { clientDiagnostic, diagnosticCode } from "./diagnostics";
 import { createJournal } from "./journal";
@@ -162,9 +162,9 @@ const summarySchema = z.object({ text: z.string() });
 export default async function plugin(bb: BbPluginApi) {
   const journal = createJournal(bb);
   const settings = bb.settings.define({
-    language: { type: "string", label: "Language", default: "en",
-      description: "Language of the interface, of speech and of the dispatcher: en (default) or ru.",
-      experimental_schema: z.string().refine((value) => !value.trim() || isLang(value.trim().toLowerCase())) },
+    language: { type: "select", label: "Default language", default: "en", options: [...languages],
+      experimental_optionLabels: { en: "English", ru: "Русский" },
+      description: "The language you speak to Jarvis. Speech recognition expects it, Jarvis answers in it, and the default voice and the interface follow it." },
     notes: { type: "string", label: "Notes for Jarvis", default: "", experimental_multiline: true,
       description: "Free text added to the dispatcher's instructions: how to address you, project nicknames, where certain work should go." },
     vocabulary: { type: "string", label: "Vocabulary", default: "",
@@ -794,36 +794,42 @@ export default async function plugin(bb: BbPluginApi) {
       const started = Date.now();
       let provider = "bb";
       const { vocabulary } = await config();
-      const forced = mode === "command" ? lang : "";
+      const command = mode === "command";
       journal.write("transcription.started", attemptId, { provider, mode, mime, bytes: file.size });
       try {
+        // The local recognizer is told the default language. BB's voice service takes only a prompt.
         let response = await transcription.transcribe(file,
           () => bb.sdk.system.transcribeVoice({ file, signal: bbSignal, prompt: recognitionPrompt(lang, vocabulary) }),
           signal, (cause) => {
             provider = "whisper";
             journal.write("transcription.fallback", attemptId, { code: diagnosticCode(cause), elapsedMs: Date.now() - started });
             bb.log.warn("BB voice service unavailable. Trying local Whisper.");
-          }, forced, recognitionPrompt(lang, vocabulary));
-        // Russian only: BB's voice service sometimes returns Russian speech as an English retelling.
-        if (mode === "command" && lang === "ru" && looksForeign(response.text)) {
-          journal.write("transcription.foreign", attemptId, { provider, ...(mode === "command" ? { text: response.text } : {}) });
-          // First a second pass through BB with a longer Russian prompt (seconds), then local Whisper with the
-          // language forced, but only for short clips: on the shared server it runs slower than real time.
+          }, lang, recognitionPrompt(lang, vocabulary));
+        // The transcript is not in the default language: the recognizer guessed the language wrong, or the user did
+        // speak another one.
+        if (looksForeign(response.text, lang, vocabulary)) {
+          journal.write("transcription.foreign", attemptId, { provider, mode, ...(command ? { text: response.text } : {}) });
+          // First a second pass through BB with a prompt that insists on the language (seconds). For a command, then
+          // local Whisper with the language forced, but only for short clips: on a shared server it runs slower than
+          // real time.
           const retryDeadline = AbortSignal.timeout(45_000);
           let retry: { text: string } | null = await bb.sdk.system.transcribeVoice({ file,
             signal: signal ? AbortSignal.any([signal, retryDeadline]) : retryDeadline, prompt: recognitionPrompt(lang, vocabulary, true) }).catch(() => null);
           if (signal?.aborted) throw new Error("aborted");
-          if (retry && !looksForeign(retry.text)) provider = "bb-retry";
-          else if (file.size <= LOCAL_RETRY_BYTES && await transcription.localReady()) {
-            retry = await transcription.local(file, signal, "ru", recognitionPrompt(lang, vocabulary)).catch(() => null);
-            provider = "whisper-ru";
+          const good = (candidate: { text: string } | null) => !!candidate?.text.trim() && !looksForeign(candidate.text, lang, vocabulary);
+          if (good(retry)) provider = "bb-retry";
+          else if (command && file.size <= LOCAL_RETRY_BYTES && await transcription.localReady()) {
+            retry = await transcription.local(file, signal, lang, recognitionPrompt(lang, vocabulary)).catch(() => null);
+            if (good(retry)) provider = `whisper-${lang}`;
             if (signal?.aborted) throw new Error("aborted");
           }
-          if (!retry?.text.trim() || looksForeign(retry.text)) {
+          if (good(retry)) response = retry!;
+          // Still foreign. A long command is refused: acting on a retelling does harm. Dictation and short phrases
+          // are kept as heard: the user may have spoken the other language or said a name.
+          else if (command && (response.text.match(/\p{L}/gu)?.length ?? 0) >= FOREIGN_REFUSED_LETTERS) {
             journal.write("transcription.error", attemptId, { provider, elapsedMs: Date.now() - started, code: "foreign" });
             return { text: "", error: tr("notRecognized") };
           }
-          response = retry;
         }
         journal.write("transcription.completed", attemptId, {
           provider, elapsedMs: Date.now() - started, empty: !response.text.trim(),

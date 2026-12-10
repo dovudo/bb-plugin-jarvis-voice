@@ -17,7 +17,6 @@ Things people say to it:
 - **“Research free voices and plug in the best one.”** Jarvis starts a research thread, follows it, and summarizes the finding and the next step.
 - **“What is left on me in Linear?”** Jarvis asks an agent with access to your tracker and reads back the short version.
 - **“Tell it to start with the logs.”** Jarvis forwards your words to the thread you were just talking about.
-
 When an agent asks a multiple-choice question, Jarvis reads it aloud and you answer with “option two” or your own words.
 
 ### Safety
@@ -42,7 +41,7 @@ In BB, open the settings of the installed Jarvis Voice plugin:
 
 | Setting | Meaning |
 | --- | --- |
-| Language | `en` (default) or `ru`: interface, speech and the language Jarvis talks in. |
+| Default language | English (default) or Русский. The language you speak to Jarvis: speech recognition expects it and asks again when a transcript comes back in another one, Jarvis answers in it, and the default voice and the interface follow it. |
 | Notes for Jarvis | Free text added to the dispatcher's instructions: how to address you, project nicknames, where certain work should go. |
 | Vocabulary | Comma-separated names you say often (projects, products, tools). Helps speech recognition spell them. |
 | Dispatcher model | Claude Code model for the Jarvis thread. Default `claude-sonnet-5-5`. |
@@ -91,7 +90,7 @@ uv pip install --python "$jarvis_stt/venv/bin/python" faster-whisper==1.2.1 av==
 
 ## Русский язык
 
-Поставьте в настройках плагина **Language** = `ru`. Интерфейс, фразы Jarvis и распознавание переключатся на русский, голосом по умолчанию станет Светлана. Диктовка в поле сообщения работает по удержанию клавиши **ё**.
+Выберите в настройках плагина **Default language** = Русский. Интерфейс, фразы Jarvis и распознавание переключатся на русский, голосом по умолчанию станет Светлана. Диктовка в поле сообщения работает по удержанию клавиши **ё**.
 
 ## Development
 

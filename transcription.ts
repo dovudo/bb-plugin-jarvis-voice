@@ -66,13 +66,23 @@ export function createTranscription(directory: string) {
   return { transcribe, local, localReady, dispose: () => { for (const child of children) child.kill(); } };
 }
 
-// BB's voice service cannot be told the language, and sometimes returns Russian speech as an English retelling.
-// Only checked when the plugin language is Russian.
-export function looksForeign(text: string) {
-  const letters = text.match(/\p{L}/gu)?.length ?? 0;
-  const cyrillic = text.match(/[\u0400-\u04FF]/g)?.length ?? 0;
-  return letters >= 25 && cyrillic / letters < 0.1;
+// BB's voice service cannot be told the language. It guesses, and sometimes guesses wrong: Russian speech comes back
+// as an English retelling, a transliteration, or as Ukrainian. The default language of the plugin is the check:
+// a transcript in another script (or with letters the language does not have) is recognized again.
+// Names from the user's vocabulary and a few words that are the same in both languages do not count.
+const shared = new Set(["jarvis", "bb", "ok", "okay"]);
+export function looksForeign(text: string, lang: Lang, vocabulary = "") {
+  const names = new Set(vocabulary.toLowerCase().match(/\p{L}+/gu) ?? []);
+  const letters = (text.toLowerCase().match(/\p{L}+/gu) ?? []).filter((word) => !names.has(word) && !shared.has(word)).join("");
+  // Three letters or fewer say nothing: "да", "ok", a name cut short.
+  if (letters.length < 4) return false;
+  const cyrillic = letters.match(/[\u0400-\u04FF]/g)?.length ?? 0;
+  if (lang === "ru") return cyrillic / letters.length < 0.1 || /[іїєґў]/.test(letters);
+  const latin = letters.match(/[a-z]/g)?.length ?? 0;
+  return latin / letters.length < 0.5;
 }
+// A long foreign transcript of a command is refused; a short one may be a name or a word the user did say.
+export const FOREIGN_REFUSED_LETTERS = 25;
 
 // Hints for the recognizer: the language and the words it tends to miss. vocabulary comes from the plugin setting
 // "Vocabulary" (project and product names the user says often).
@@ -84,7 +94,9 @@ export function recognitionPrompt(lang: Lang, vocabulary: string, retry = false)
         (names ? `: ${names}` : "") + ". Русские слова пиши кириллицей, английские названия латиницей."
       : "Разговор по-русски с голосовым ассистентом Jarvis в BB: тред, агент, проект, задачи" + (names ? `, ${names}` : "") + ".";
   }
-  return "A voice command to the Jarvis assistant in BB: thread, agent, project, issues" + (names ? `, ${names}` : "") + ".";
+  return retry
+    ? "This recording is in English. The user speaks English" + (names ? ` and names such as ${names}` : "") + ". Write it in English."
+    : "A voice command to the Jarvis assistant in BB: thread, agent, project, issues" + (names ? `, ${names}` : "") + ".";
 }
 // About 30 seconds at the recorder's 32 kbps.
 export const LOCAL_RETRY_BYTES = 130_000;

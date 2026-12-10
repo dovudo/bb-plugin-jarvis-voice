@@ -130,7 +130,7 @@ export function useSpeechOutput(rpc: PluginRpcClient<typeof rpcContract>, connec
       const started = () => { if (current() && !index) trace("speech.started", details); };
       if (selected === "system") {
         speakSystem(piece, rate, { started, finished: () => playPart(index + 1),
-          failed: () => fail("system-voice", appText(language, "systemVoiceFailed")) });
+          failed: () => fail("system-voice", appText(language, "systemVoiceFailed")) }, language);
         return;
       }
       for (let ahead = 0; ahead <= PARTS_AHEAD; ahead++) prefetch(index + ahead);
@@ -158,7 +158,7 @@ export function useSpeechOutput(rpc: PluginRpcClient<typeof rpcContract>, connec
         trace("speech.fallback", { ...details, part: index, code: synthesisFailure(cause) ?? diagnosticCode(cause) });
         setStatus(appText(language, "speechFallback"));
         speakSystem(piece, rate, { started, finished: () => playPart(index + 1),
-          failed: () => fail("system-voice", appText(language, "speechFailed")) });
+          failed: () => fail("system-voice", appText(language, "speechFailed")) }, language);
       });
     }
     playPart(0);
